@@ -1,0 +1,12 @@
+{
+  "name": "pikpak-web-downloader",
+  "version": "1.4.0",
+  "private": true,
+  "type": "module",
+  "description": "PikPak 網頁下載器 Chrome 擴充功能",
+  "scripts": {
+    "test": "node --test --test-isolation=none tests/*.test.js",
+    "icons": "node scripts/make-icons.mjs",
+    "validate": "node scripts/validate-extension.mjs"
+  }
+}

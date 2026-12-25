@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "name": "PikPak 網頁下載器",
+  "version": "1.4.0",
+  "description": "在 PikPak 網頁版直接下載網盤與分享檔案，不需安裝 App。支援資料夾遞迴、批次佇列與進度顯示。",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "downloads",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://mypikpak.com/*",
+    "https://www.mypikpak.com/*",
+    "https://pikpak.com/*",
+    "https://www.pikpak.com/*",
+    "https://api-drive.mypikpak.com/*",
+    "https://user.mypikpak.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "PikPak 下載器：開啟或關閉下載面板",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://mypikpak.com/*",
+        "https://www.mypikpak.com/*",
+        "https://pikpak.com/*",
+        "https://www.pikpak.com/*"
+      ],
+      "js": [
+        "content/page-bridge.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://mypikpak.com/*",
+        "https://www.mypikpak.com/*",
+        "https://pikpak.com/*",
+        "https://www.pikpak.com/*"
+      ],
+      "js": [
+        "content/styles.js",
+        "content/content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
