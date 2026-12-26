@@ -24,6 +24,10 @@ import {
 
 const QUEUE_SESSION_KEY = 'ppdQueueV1';
 const MOTRIX_ALARM = 'ppd-motrix-poll';
+const RETRY_ALARM = 'ppd-retry-wake';
+const AUTO_RETRY_MAX = 5;
+const AUTO_RETRY_DEFAULT = 2;
+const AUTO_RETRY_DELAYS_MS = [3000, 8000, 20000, 30000, 60000];
 const MAX_FILES = 5000;
 const MAX_SCAN_DEPTH = 30;
 const MAX_CONCURRENT_DOWNLOADS = 2;
@@ -51,6 +55,98 @@ const motrixOptionCache = new Map();
 let ledger = null;
 let ledgerLoadingPromise = null;
 let ledgerWriteChain = Promise.resolve();
+let retryWakeTimer = null;
+let retryWakeAt = 0;
+let retryAlarmAt = 0;
+
+async function getAutoRetryLimit() {
+  try {
+    const stored = await chrome.storage.local.get({ autoRetry: String(AUTO_RETRY_DEFAULT) });
+    const raw = stored?.autoRetry;
+    if (raw === undefined || raw === null) return AUTO_RETRY_DEFAULT;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return AUTO_RETRY_DEFAULT;
+    return Math.max(0, Math.min(AUTO_RETRY_MAX, Math.floor(value)));
+  } catch {
+    return AUTO_RETRY_DEFAULT;
+  }
+}
+
+async function scheduleAutoRetry(item) {
+  if (!item) return false;
+  const limit = await getAutoRetryLimit();
+  const used = Math.max(0, Math.floor(Number(item.retryCount) || 0));
+  if (limit <= 0 || used >= limit) return false;
+  const delay = AUTO_RETRY_DELAYS_MS[Math.min(used, AUTO_RETRY_DELAYS_MS.length - 1)];
+  if (item.downloader !== 'motrix' && item.downloadId !== null && item.downloadId !== undefined) {
+    item.resumeDownloadId = item.downloadId;
+  }
+  item.retryCount = used + 1;
+  item.status = 'pending';
+  item.nextRetryAt = Date.now() + delay;
+  item.error = null;
+  item.errorCode = null;
+  item.downloadId = null;
+  item.motrixGid = null;
+  item.motrixReceived = 0;
+  item.updatedAt = Date.now();
+  return true;
+}
+
+function syncRetryWake() {
+  let earliest = 0;
+  for (const item of queue) {
+    if (!item || item.status !== 'pending' || !item.nextRetryAt) continue;
+    if (item.downloader === 'motrix' && item.motrixGid) continue;
+    if (!earliest || item.nextRetryAt < earliest) earliest = item.nextRetryAt;
+  }
+
+  if (!earliest) {
+    if (retryWakeTimer) {
+      clearTimeout(retryWakeTimer);
+      retryWakeTimer = null;
+    }
+    retryWakeAt = 0;
+    if (retryAlarmAt) {
+      retryAlarmAt = 0;
+      try {
+        if (chrome.alarms?.clear) {
+          const result = chrome.alarms.clear(RETRY_ALARM);
+          if (result && typeof result.catch === 'function') result.catch(() => {});
+        }
+      } catch {
+        // Ignore alarm failures.
+      }
+    }
+    return;
+  }
+
+  if (!retryWakeTimer || retryWakeAt !== earliest) {
+    if (retryWakeTimer) clearTimeout(retryWakeTimer);
+    retryWakeAt = earliest;
+    const delay = Math.max(0, earliest - Date.now()) + 50;
+    retryWakeTimer = setTimeout(() => {
+      retryWakeTimer = null;
+      retryWakeAt = 0;
+      pumpQueue().catch((error) => {
+        console.warn('[PikPak Downloader] retry wake error:', error?.code || error?.message || 'unknown');
+      });
+    }, delay);
+    if (retryWakeTimer && typeof retryWakeTimer.unref === 'function') retryWakeTimer.unref();
+  }
+
+  if (retryAlarmAt !== earliest) {
+    retryAlarmAt = earliest;
+    try {
+      if (chrome.alarms?.create) {
+        const result = chrome.alarms.create(RETRY_ALARM, { when: earliest + 500 });
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      }
+    } catch {
+      // Ignore alarm failures; the panel polling also wakes due retries.
+    }
+  }
+}
 
 function normalizePathKey(value) {
   return String(value || '')
@@ -398,10 +494,13 @@ async function reconcileQueue() {
         continue;
       }
       if (!download) {
-        item.status = 'error';
-        item.error = '找不到對應的下載項目。';
-        item.errorCode = 'DOWNLOAD_NOT_FOUND';
-        item.updatedAt = Date.now();
+        const retryScheduled = await scheduleAutoRetry(item);
+        if (!retryScheduled) {
+          item.status = 'error';
+          item.error = '找不到對應的下載項目。';
+          item.errorCode = 'DOWNLOAD_NOT_FOUND';
+          item.updatedAt = Date.now();
+        }
         changed = true;
       } else if (download.state === 'complete') {
         item.status = 'complete';
@@ -416,9 +515,12 @@ async function reconcileQueue() {
           item.error = null;
           item.errorCode = null;
         } else {
-          item.status = 'error';
-          item.error = `下載中斷：${download.error || 'UNKNOWN'}`;
-          item.errorCode = 'DOWNLOAD_INTERRUPTED';
+          const retryScheduled = await scheduleAutoRetry(item);
+          if (!retryScheduled) {
+            item.status = 'error';
+            item.error = `下載中斷：${download.error || 'UNKNOWN'}`;
+            item.errorCode = 'DOWNLOAD_INTERRUPTED';
+          }
         }
         item.updatedAt = Date.now();
         changed = true;
@@ -715,6 +817,8 @@ async function handleStartDownloads(message, sender) {
       motrixGid: null,
       motrixReceived: 0,
       motrixTotal: 0,
+      retryCount: 0,
+      nextRetryAt: 0,
       status: 'pending',
       downloadId: null,
       error: null,
@@ -938,9 +1042,11 @@ async function startBrowserDownload(url, item) {
     saveAs: false
   };
   if (item?.resumeDownloadId !== undefined && item?.resumeDownloadId !== null) {
+    const resumeId = item.resumeDownloadId;
+    item.resumeDownloadId = null;
     try {
-      await chrome.downloads.resume(item.resumeDownloadId);
-      return item.resumeDownloadId;
+      await chrome.downloads.resume(resumeId);
+      return resumeId;
     } catch {
       // Resume may be rejected when the partial file is gone; fall back to a new download.
     }
@@ -1021,6 +1127,7 @@ function isItemActiveForPump(item) {
 function isPendingForPump(item) {
   if (!item || item.status !== 'pending') return false;
   if (item.downloader === 'motrix' && item.motrixGid) return false;
+  if (item.nextRetryAt && item.nextRetryAt > Date.now()) return false;
   return true;
 }
 
@@ -1085,10 +1192,13 @@ async function refreshMotrixQueue() {
         // Any JSON-RPC response means the connection itself is alive.
         reachable = true;
         if (/not found/i.test(`${error?.apiError || ''} ${error?.message || ''}`)) {
-          item.status = 'error';
-          item.error = 'Motrix 找不到這個下載任務（可能已在 Motrix 中移除）。';
-          item.errorCode = 'MOTRIX_GID_NOT_FOUND';
-          item.updatedAt = Date.now();
+          const retryScheduled = await scheduleAutoRetry(item);
+          if (!retryScheduled) {
+            item.status = 'error';
+            item.error = 'Motrix 找不到這個下載任務（可能已在 Motrix 中移除）。';
+            item.errorCode = 'MOTRIX_GID_NOT_FOUND';
+            item.updatedAt = Date.now();
+          }
           changed = true;
           finished = true;
         }
@@ -1112,10 +1222,13 @@ async function refreshMotrixQueue() {
       finished = true;
       await markLedgerComplete(item);
     } else if (state === 'error') {
-      item.status = 'error';
-      item.error = `Motrix 下載失敗：${status?.errorMessage || '未知錯誤'}`;
-      item.errorCode = 'DOWNLOAD_INTERRUPTED';
-      item.updatedAt = now;
+      const retryScheduled = await scheduleAutoRetry(item);
+      if (!retryScheduled) {
+        item.status = 'error';
+        item.error = `Motrix 下載失敗：${status?.errorMessage || '未知錯誤'}`;
+        item.errorCode = 'DOWNLOAD_INTERRUPTED';
+        item.updatedAt = now;
+      }
       changed = true;
       finished = true;
     } else if (state === 'removed') {
@@ -1217,6 +1330,7 @@ async function pumpQueue() {
       if (item.status !== 'pending') continue;
 
       item.status = 'resolving';
+      item.nextRetryAt = 0;
       item.updatedAt = Date.now();
       await persistQueue();
       if (item.status !== 'resolving') continue;
@@ -1299,11 +1413,14 @@ async function pumpQueue() {
           continue;
         }
         const publicError = toPublicError(error);
-        item.status = 'error';
-        item.error = publicError.message;
-        item.errorCode = publicError.code;
-        item.updatedAt = Date.now();
-        if (publicError.pauseQueue) queuePausedReason = publicError.message;
+        const retryScheduled = !publicError.pauseQueue && await scheduleAutoRetry(item);
+        if (!retryScheduled) {
+          item.status = 'error';
+          item.error = publicError.message;
+          item.errorCode = publicError.code;
+          item.updatedAt = Date.now();
+          if (publicError.pauseQueue) queuePausedReason = publicError.message;
+        }
       }
 
       await persistQueue();
@@ -1317,6 +1434,7 @@ async function pumpQueue() {
     updateBadge();
     broadcastQueueUpdate();
     syncMotrixWatchers();
+    syncRetryWake();
   }
 }
 
@@ -1341,9 +1459,12 @@ async function handleDownloadChanged(delta) {
       item.error = null;
       item.errorCode = null;
     } else {
-      item.status = 'error';
-      item.error = `下載中斷：${delta.error?.current || 'UNKNOWN'}`;
-      item.errorCode = 'DOWNLOAD_INTERRUPTED';
+      const retryScheduled = await scheduleAutoRetry(item);
+      if (!retryScheduled) {
+        item.status = 'error';
+        item.error = `下載中斷：${delta.error?.current || 'UNKNOWN'}`;
+        item.errorCode = 'DOWNLOAD_INTERRUPTED';
+      }
     }
     item.updatedAt = Date.now();
     changed = true;
@@ -1361,6 +1482,11 @@ async function handleDownloadChanged(delta) {
 async function buildQueueSummary() {
   await loadQueue();
   await refreshMotrixQueue();
+  if (queue.some((item) => isPendingForPump(item))) {
+    pumpQueue().catch((error) => {
+      console.warn('[PikPak Downloader] pump error:', error?.code || error?.message || 'unknown');
+    });
+  }
   const counts = countQueue();
 
   const activeItems = queue.filter((item) => item.status === 'downloading' && item.downloadId);
@@ -1438,7 +1564,8 @@ async function buildQueueSummary() {
       size,
       receivedBytes,
       totalBytes: totalBytesForItem,
-      relativePath: item.relativePath || ''
+      relativePath: item.relativePath || '',
+      retryCount: Number(item.retryCount) || 0
     };
   });
 
@@ -1469,6 +1596,8 @@ async function handleRetryFailed() {
       item.downloadId = null;
       item.motrixGid = null;
       item.motrixReceived = 0;
+      item.retryCount = 0;
+      item.nextRetryAt = 0;
       item.updatedAt = Date.now();
       retried += 1;
     }
@@ -1623,10 +1752,18 @@ chrome.downloads.onChanged.addListener((delta) => {
 });
 
 chrome.alarms?.onAlarm?.addListener((alarm) => {
-  if (!alarm || alarm.name !== MOTRIX_ALARM) return;
-  refreshMotrixQueue().catch((error) => {
-    console.warn('[PikPak Downloader] motrix poll error:', error?.message || 'unknown');
-  });
+  if (!alarm) return;
+  if (alarm.name === MOTRIX_ALARM) {
+    refreshMotrixQueue().catch((error) => {
+      console.warn('[PikPak Downloader] motrix poll error:', error?.message || 'unknown');
+    });
+    return;
+  }
+  if (alarm.name === RETRY_ALARM) {
+    pumpQueue().catch((error) => {
+      console.warn('[PikPak Downloader] retry wake error:', error?.code || error?.message || 'unknown');
+    });
+  }
 });
 
 chrome.action.onClicked.addListener(async (tab) => {

@@ -45,6 +45,7 @@
       rootFolder: 'PikPak',
       downloader: 'browser',
       concurrency: '',
+      autoRetry: '2',
       motrixPort: '16800',
       motrixSecret: '',
       motrixDir: '',
@@ -357,6 +358,13 @@
                   <span class="ppd-folder-hint ppd-concurrency-hint">留空 = 自動（瀏覽器預設 2 個）</span>
                 </div>
               </div>
+              <div class="ppd-engine-setting">
+                <label class="ppd-folder-label" for="ppd-auto-retry-input">失敗自動重試</label>
+                <div class="ppd-concurrency-row">
+                  <input id="ppd-auto-retry-input" class="ppd-input ppd-concurrency-input ppd-auto-retry-input" type="number" inputmode="numeric" min="0" max="5" step="1" placeholder="0" autocomplete="off" aria-label="失敗自動重試次數">
+                  <span class="ppd-folder-hint ppd-auto-retry-hint">次（0 = 不自動重試；間隔 3、8、20、30、60 秒）</span>
+                </div>
+              </div>
               <div class="ppd-motrix" hidden>
                 <div class="ppd-motrix-row">
                   <label class="ppd-motrix-field">
@@ -437,6 +445,7 @@
       engineSelect: shadow.querySelector('.ppd-engine-select'),
       concurrencyInput: shadow.querySelector('.ppd-concurrency-input'),
       concurrencyHint: shadow.querySelector('.ppd-concurrency-hint'),
+      autoRetryInput: shadow.querySelector('.ppd-auto-retry-input'),
       motrixBox: shadow.querySelector('.ppd-motrix'),
       motrixPort: shadow.querySelector('.ppd-motrix-port'),
       motrixSecret: shadow.querySelector('.ppd-motrix-secret'),
@@ -552,6 +561,14 @@
       persistEngineSettings();
     });
 
+    els.autoRetryInput.addEventListener('change', () => commitAutoRetry());
+    els.autoRetryInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        els.autoRetryInput.blur();
+      }
+    });
+
     els.concurrencyInput.addEventListener('change', () => commitConcurrency());
     els.concurrencyInput.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
@@ -657,6 +674,22 @@
     return String(Math.min(10, Math.floor(parsed)));
   }
 
+  function normalizeAutoRetry(value) {
+    const text = String(value ?? '').trim();
+    if (!text) return '0';
+    const parsed = Number(text);
+    if (!Number.isFinite(parsed) || parsed < 0) return '0';
+    return String(Math.min(5, Math.floor(parsed)));
+  }
+
+  function commitAutoRetry() {
+    if (!state.els) return;
+    const normalized = normalizeAutoRetry(state.els.autoRetryInput.value);
+    state.settings.autoRetry = normalized;
+    if (state.els.autoRetryInput.value !== normalized) state.els.autoRetryInput.value = normalized;
+    persistEngineSettings();
+  }
+
   function commitConcurrency() {
     if (!state.els) return;
     const raw = String(state.els.concurrencyInput.value ?? '').trim();
@@ -709,6 +742,7 @@
       chrome.storage.local.set({
         downloader: state.settings.downloader,
         concurrency: state.settings.concurrency,
+        autoRetry: state.settings.autoRetry,
         motrixPort: state.settings.motrixPort,
         motrixSecret: state.settings.motrixSecret,
         motrixDir: state.settings.motrixDir,
@@ -797,6 +831,7 @@
         rootFolder: 'PikPak',
         downloader: 'browser',
         concurrency: '',
+        autoRetry: '2',
         motrixPort: '16800',
         motrixSecret: '',
         motrixDir: '',
@@ -807,6 +842,7 @@
         state.settings.rootFolder = normalizeRootFolderInput(result.rootFolder || 'PikPak');
         state.settings.downloader = result.downloader === 'motrix' ? 'motrix' : 'browser';
         state.settings.concurrency = normalizeConcurrency(result.concurrency);
+        state.settings.autoRetry = normalizeAutoRetry(result.autoRetry === undefined ? '2' : result.autoRetry);
         state.settings.motrixPort = normalizeMotrixPort(result.motrixPort);
         state.settings.motrixSecret = String(result.motrixSecret || '');
         state.settings.motrixDir = String(result.motrixDir || '').trim();
@@ -816,6 +852,7 @@
           state.els.rootFolderInput.value = state.settings.rootFolder;
           state.els.engineSelect.value = state.settings.downloader;
           state.els.concurrencyInput.value = state.settings.concurrency;
+          state.els.autoRetryInput.value = state.settings.autoRetry;
           state.els.motrixPort.value = state.settings.motrixPort;
           state.els.motrixSecret.value = state.settings.motrixSecret;
           state.els.motrixDir.value = state.settings.motrixDir;
@@ -1112,6 +1149,8 @@
         meta.textContent = item.error || '下載失敗';
       } else if (item.status === 'downloading') {
         meta.textContent = `${formatBytes(item.receivedBytes)} / ${formatBytes(item.totalBytes || item.size)}`;
+      } else if (item.status === 'pending' && item.retryCount > 0) {
+        meta.textContent = `等待自動重試（第 ${item.retryCount} 次）`;
       } else {
         meta.textContent = formatBytes(item.size);
       }
@@ -1366,6 +1405,7 @@
       if (state.els && state.els.rootFolderInput.value !== rootFolder) state.els.rootFolderInput.value = rootFolder;
       commitMotrixInputs();
       commitConcurrency();
+      commitAutoRetry();
       const downloader = state.settings.downloader === 'motrix' ? 'motrix' : 'browser';
       const options = {
         preserveFolders: state.settings.preserveFolders,

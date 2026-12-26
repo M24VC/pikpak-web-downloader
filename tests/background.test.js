@@ -1168,6 +1168,7 @@ test('background resume: a completed file is skipped on the next run and a new f
 
 test('background resume: an interrupted browser download is resumed instead of restarted', async () => {
   const harness = await driveHarnessWithFiles(['f1']);
+  await chrome.storage.local.set({ autoRetry: '0' });
 
   const first = await harness.sendMessage(startRequest(['f1']));
   assert.equal(first.ok, true);
@@ -1321,4 +1322,94 @@ test('background resume motrix: a task already completed inside Motrix is skippe
   assert.equal(response.queued, 0);
   assert.equal(response.skippedCompleted, 1);
   assert.equal(addCount, 0);
+});
+
+
+test('background auto-retry: an interrupted browser download is retried automatically and stops after the limit', async () => {
+  const harness = await driveHarnessWithFiles(['f1']);
+  await chrome.storage.local.set({ autoRetry: '1' });
+
+  const first = await harness.sendMessage(startRequest(['f1']));
+  assert.equal(first.ok, true);
+  await waitFor(() => harness.downloadCalls.length === 1);
+  const id = harness.downloadCalls[0].id;
+
+  harness.downloadStates.set(id, { id, state: 'interrupted', error: 'NETWORK_FAILED', bytesReceived: 1, totalBytes: 10, filename: 'PikPak/f1.bin' });
+  harness.emitDownloadChange({ id, state: { current: 'interrupted' }, error: { current: 'NETWORK_FAILED' } });
+  await wait(80);
+
+  const queued = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  const pendingItem = queued.summary.items.find((entry) => entry.name === 'f1.bin');
+  assert.equal(pendingItem.status, 'pending');
+  assert.equal(pendingItem.retryCount, 1);
+
+  await wait(3300);
+  const after = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  assert.equal(after.summary.counts.error, 0);
+  assert.equal(harness.resumedIds[0], id);
+  assert.equal(harness.downloadCalls.length, 1);
+
+  harness.downloadStates.set(id, { id, state: 'interrupted', error: 'NETWORK_FAILED', bytesReceived: 2, totalBytes: 10, filename: 'PikPak/f1.bin' });
+  harness.emitDownloadChange({ id, state: { current: 'interrupted' }, error: { current: 'NETWORK_FAILED' } });
+  await wait(80);
+
+  const exhausted = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  assert.equal(exhausted.summary.counts.error, 1);
+});
+
+test('background auto-retry: a failed Motrix task is re-added automatically after the backoff', async () => {
+  const tasks = new Map();
+  let addCount = 0;
+  const harness = await loadBackgroundHarness({
+    fetchImpl: async (url, init) => {
+      const parsed = new URL(url);
+      if ((parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') && parsed.pathname === '/jsonrpc') {
+        const body = JSON.parse(init.body);
+        if (body.method === 'aria2.getGlobalOption') {
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { dir: 'C:\\Users\\Test\\Downloads' } });
+        }
+        if (body.method === 'aria2.addUri') {
+          addCount += 1;
+          const gid = `g${addCount}`;
+          tasks.set(gid, { gid, status: 'active', totalLength: '10', completedLength: '1', errorMessage: '' });
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: gid });
+        }
+        if (body.method === 'aria2.tellStatus') {
+          const gid = body.params[1];
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: tasks.get(gid) });
+        }
+      }
+      if (parsed.hostname === 'user.mypikpak.com' && parsed.pathname === '/v1/shield/captcha/init') {
+        return jsonResponse({ captcha_token: 'cap-token', expires_in: 300 });
+      }
+      if (parsed.hostname === 'api-drive.mypikpak.com') {
+        if (parsed.pathname === '/drive/v1/files') return jsonResponse({ files: [], next_page_token: '' });
+        if (parsed.pathname === '/drive/v1/files/f1') {
+          return jsonResponse({ id: 'f1', name: 'f1.bin', web_content_link: 'https://dl.example/f1' });
+        }
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }
+  });
+  await chrome.storage.local.set({ autoRetry: '1' });
+
+  const start = await harness.sendMessage(startRequest(['f1'], {
+    downloader: 'motrix',
+    motrix: { port: '16800', secret: 'tok', dir: '' }
+  }));
+  assert.equal(start.ok, true);
+  await waitFor(() => addCount === 1);
+  await wait(60);
+
+  tasks.set('g1', { gid: 'g1', status: 'error', totalLength: '10', completedLength: '1', errorMessage: 'timeout' });
+  const mid = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  const pendingItem = mid.summary.items.find((entry) => entry.name === 'f1.bin');
+  assert.equal(pendingItem.status, 'pending');
+  assert.equal(pendingItem.retryCount, 1);
+
+  await wait(3300);
+  const after = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  assert.equal(addCount, 2);
+  assert.equal(after.summary.counts.downloading, 1);
+  assert.equal(after.summary.counts.error, 0);
 });
