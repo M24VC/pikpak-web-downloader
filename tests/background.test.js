@@ -339,7 +339,7 @@ async function loadBackgroundHarness({ fetchImpl, startDownloadId = 100, tabId =
     });
   }
 
-  return { currentAuth, downloadCalls, canceledIds, resumedIds, alarmCalls, alarmListeners, downloadStates, emitDownloadChange, sendMessage };
+  return { currentAuth, downloadCalls, canceledIds, resumedIds, alarmCalls, alarmListeners, downloadStates, emitDownloadChange, sendMessage, messageListeners };
 }
 
 test('background cancel: cancels active and pending downloads and honors a custom root folder', async () => {
@@ -1412,4 +1412,40 @@ test('background auto-retry: a failed Motrix task is re-added automatically afte
   assert.equal(addCount, 2);
   assert.equal(after.summary.counts.downloading, 1);
   assert.equal(after.summary.counts.error, 0);
+});
+
+
+test('background message listener: always settles once and tolerates a closed response channel', async () => {
+  const harness = await loadBackgroundHarness({
+    fetchImpl: async () => { throw new Error('unexpected fetch'); }
+  });
+  const listener = harness.messageListeners[0];
+
+  const invalid = await new Promise((resolve) => {
+    const keepOpen = listener({ type: 'PPD_CANCEL_ITEM', uid: '' }, { tab: { id: 7 } }, resolve);
+    assert.equal(keepOpen, true);
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, 'INVALID_ARGUMENT');
+
+  // 分頁在等待回應期間關閉／導覽：sendResponse 會丟出「port 已關閉」。
+  // 監聽器必須吞掉這個錯誤、只回應一次，也不能產生未處理的 rejection。
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const calls = [];
+    await new Promise((resolve) => {
+      const keepOpen = listener({ type: 'PPD_GET_QUEUE' }, { tab: { id: 7 } }, () => {
+        calls.push(1);
+        throw new Error('Attempting to use a disconnected port object');
+      });
+      assert.equal(keepOpen, true);
+      setTimeout(resolve, 100);
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });

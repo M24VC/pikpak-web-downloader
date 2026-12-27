@@ -18,6 +18,7 @@
 - 可控制同時下載數量（並發）：面板底部「同時下載數」填 1～10；留空 = 自動（瀏覽器 2 個；Motrix 依 Motrix 的「最大同時下載數」）。
 - Motrix 模式還可控制「每任務連接數」（單檔多線程數）：填 1～64 會逐任務覆寫 `split` / `max-connection-per-server`。
 - 掃描資料夾時會自動重試暫時性的網路錯誤（最多 3 次）；單一子資料夾重試後仍失敗時會先跳過並在面板提示，不會讓整批下載失敗。
+- 面板與背景 Service Worker 的通訊具備容錯：背景忙碌或通道暫時中斷時會自動重送一次，長時間掃描期間也會保持 Service Worker 清醒，避免出現「message channel closed」錯誤。
 - 分享頁若有密碼，可直接在面板輸入分享密碼解鎖。
 - 下載檔案會儲存到瀏覽器預設下載資料夾下的自訂子資料夾，預設保留資料夾結構。
 - 登入 Token 只會用於當次請求，不會寫入擴充功能儲存空間或傳送到第三方伺服器。
@@ -234,6 +235,24 @@ Chrome 擴充功能的下載 API 只允許相對於瀏覽器預設下載資料�
 - 只有連續 3 個子資料夾都連不上時，才會中止並顯示這個錯誤；請檢查網路／VPN 後重新整理 PikPak 頁面再試。
 
 另外，瀏覽器 Console 出現的 `Delete folder expired docs ...` 或 `api-drive.mypikpak.com/vip/v1/task/status?... 400` 是 PikPak 網頁自己的訊息，與插件無關。
+
+### chrome://extensions 出現「message channel closed before a response was received」
+
+完整訊息通常是：
+
+`A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received`
+
+這是 Chrome 在「面板已把訊息送給背景 Service Worker，但背景還沒回覆前通道就關閉」時記錄的錯誤，常見於：
+
+- 背景 Service Worker 閒置被 Chrome 回收、正在重新喚醒的瞬間。
+- 掃描很大的資料夾（超過 30 秒）時 Service Worker 被回收。
+- 訊息還沒回來就重新整理／切換頁面，或剛在 `chrome://extensions` 重新載入擴充功能。
+
+v1.5.1 起已做以下處理，通常不需要再理會這個訊息：
+
+- 面板按鈕（重試失敗、清除已結束、重設完成紀錄、開啟下載資料夾、取消全部、個別取消）遇到通道中斷會自動重送一次；仍失敗時改顯示中文提示「背景服務連線中斷（可能正在重新啟動），請再試一次。」，不再於 `chrome://extensions` 留下未捕捉的錯誤。
+- 掃描資料夾、建立下載清單、測試 Motrix 連線與取消下載期間，背景會定期呼叫 extension API 保持清醒。
+- 若面板顯示「擴充功能已重新載入或更新，請按 F5 重新整理此頁面後再試。」，請在 PikPak 分頁按 F5 重新整理即可（重新載入擴充功能後，舊分頁的內容腳本會失效）。
 
 ### Motrix 顯示「無法連線到 Motrix」
 

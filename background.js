@@ -40,6 +40,8 @@ const TERMINAL_STATUSES = new Set(['complete', 'error', 'canceled']);
 const LEDGER_KEY = 'ppdDownloadLedger';
 const LEDGER_LIMIT = 20000;
 const LEDGER_PATH_DEPTH = 12;
+const LONG_RUNNING_MESSAGE_TYPES = new Set(['PPD_SCAN_CURRENT', 'PPD_START_DOWNLOADS', 'PPD_MOTRIX_TEST', 'PPD_CANCEL_ALL', 'PPD_CANCEL_ITEM']);
+const KEEP_ALIVE_INTERVAL_MS = 20_000;
 
 const authCache = new Map();
 let queue = [];
@@ -1729,18 +1731,53 @@ const MESSAGE_HANDLERS = {
   PPD_OPEN_FOLDER: handleOpenFolder
 };
 
+// MV3 Service Worker 閒置約 30 秒會被回收；掃描大量資料夾或建立下載清單可能超過這個時間。
+// 處理長工作時定期呼叫 extension API，可重置閒置計時器，避免回應通道在途中被關閉。
+function startKeepAlive() {
+  let timer = null;
+  const ping = () => {
+    try {
+      if (typeof chrome.runtime?.getPlatformInfo === 'function') {
+        chrome.runtime.getPlatformInfo(() => { void chrome.runtime.lastError; });
+      }
+    } catch {
+      // Ignore keep-alive failures.
+    }
+  };
+  try {
+    timer = setInterval(ping, KEEP_ALIVE_INTERVAL_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  } catch {
+    timer = null;
+  }
+  return () => {
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') return false;
   const handler = MESSAGE_HANDLERS[message.type];
   if (!handler) return false;
 
+  const stopKeepAlive = LONG_RUNNING_MESSAGE_TYPES.has(message.type) ? startKeepAlive() : null;
+  const respond = (payload) => {
+    if (stopKeepAlive) stopKeepAlive();
+    try {
+      sendResponse(payload);
+    } catch {
+      // 分頁已關閉或導覽時訊息通道可能已關閉，忽略即可。
+    }
+  };
+
   Promise.resolve()
     .then(() => handler(message, sender))
     .then((result) => {
-      sendResponse(result || { ok: false, error: { code: 'UNKNOWN', message: '未知的請求。', pauseQueue: false, needsPassCode: false } });
+      respond(result || { ok: false, error: { code: 'UNKNOWN', message: '未知的請求。', pauseQueue: false, needsPassCode: false } });
     })
     .catch((error) => {
-      sendResponse({ ok: false, error: toPublicError(error) });
+      respond({ ok: false, error: toPublicError(error) });
     });
   return true;
 });

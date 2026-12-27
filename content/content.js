@@ -51,7 +51,8 @@
       motrixDir: '',
       motrixConnections: ''
     },
-    toastTimer: null
+    toastTimer: null,
+    reloadNoticeShown: false
   };
 
   function formatBytes(bytes) {
@@ -255,14 +256,42 @@
     return { ...context, auth: readAuth() };
   }
 
+  const RUNTIME_CHANNEL_CLOSED_PATTERN = /message channel closed|message port closed|receiving end does not exist/i;
+  const RUNTIME_CONTEXT_INVALIDATED_PATTERN = /extension context invalidated|context invalidated/i;
+
+  function classifyRuntimeError(rawMessage) {
+    const message = String(rawMessage || '').trim() || '擴充功能通訊失敗';
+    if (RUNTIME_CONTEXT_INVALIDATED_PATTERN.test(message)) return { code: 'CONTEXT_INVALIDATED', message };
+    if (RUNTIME_CHANNEL_CLOSED_PATTERN.test(message)) return { code: 'CHANNEL_CLOSED', message };
+    return { code: 'RUNTIME_ERROR', message };
+  }
+
+  function createRuntimeError(rawMessage) {
+    const info = classifyRuntimeError(rawMessage);
+    const error = new Error(info.message);
+    error.code = info.code;
+    return error;
+  }
+
+  function describeRuntimeError(error, fallback = '擴充功能通訊失敗，請再試一次。') {
+    const code = error?.code || classifyRuntimeError(error?.message).code;
+    if (code === 'CONTEXT_INVALIDATED') return '擴充功能已重新載入，請重新整理此頁面（F5）後再試。';
+    if (code === 'CHANNEL_CLOSED') return '背景服務連線中斷（可能正在重新啟動），請再試一次。';
+    return error?.message || fallback;
+  }
+
   function sendRuntimeMessage(message) {
     return new Promise((resolve, reject) => {
+      if (!chrome.runtime?.id) {
+        reject(createRuntimeError('Extension context invalidated.'));
+        return;
+      }
       try {
         chrome.runtime.sendMessage(message, (response) => {
           try {
             const lastError = chrome.runtime.lastError;
             if (lastError) {
-              reject(new Error(lastError.message || '擴充功能通訊失敗'));
+              reject(createRuntimeError(lastError.message));
               return;
             }
             resolve(response);
@@ -271,9 +300,41 @@
           }
         });
       } catch (error) {
-        reject(error);
+        reject(createRuntimeError(error?.message));
       }
     });
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  // UI 事件專用：Service Worker 正在喚醒或訊息通道暫時中斷時，不讓 Promise 變成未捕捉的 rejection，
+  // 而是回傳 { ok:false, error } 讓按鈕可以顯示提示；通道中斷這類可重試的錯誤會自動再送一次。
+  async function requestBackground(message, { retries = 0, retryDelayMs = 350 } = {}) {
+    let lastError = null;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      try {
+        const response = await sendRuntimeMessage(message);
+        if (response === undefined || response === null) {
+          return { ok: false, error: { code: 'NO_RESPONSE', message: '背景服務沒有回應，請再試一次。' } };
+        }
+        return response;
+      } catch (error) {
+        lastError = error;
+        const transient = error?.code === 'CHANNEL_CLOSED';
+        if (!transient || attempt >= retries || !chrome.runtime?.id) break;
+        await sleep(retryDelayMs);
+      }
+    }
+    const info = classifyRuntimeError(lastError?.message);
+    return {
+      ok: false,
+      error: {
+        code: info.code,
+        message: describeRuntimeError(lastError, '擴充功能通訊失敗，請再試一次。')
+      }
+    };
   }
 
   function buildTemplate() {
@@ -505,25 +566,33 @@
 
     els.downloadBtn.addEventListener('click', () => startDownloads());
     els.retryBtn.addEventListener('click', async () => {
-      await sendRuntimeMessage({ type: 'PPD_RETRY_FAILED' });
+      const response = await requestBackground({ type: 'PPD_RETRY_FAILED' }, { retries: 1 });
+      if (response?.ok) {
+        if (response.retried) showToast(`已重新排入 ${response.retried} 個失敗項目`);
+      } else {
+        showToast(response?.error?.message || '重試失敗，請稍後再試');
+      }
       await refreshQueue();
     });
     els.clearBtn.addEventListener('click', async () => {
-      await sendRuntimeMessage({ type: 'PPD_CLEAR_FINISHED' });
+      const response = await requestBackground({ type: 'PPD_CLEAR_FINISHED' }, { retries: 1 });
+      if (response?.ok === false) showToast(response.error?.message || '清除失敗，請稍後再試');
       await refreshQueue();
     });
     els.forgetBtn.addEventListener('click', async () => {
-      const response = await sendRuntimeMessage({ type: 'PPD_FORGET_COMPLETED' });
-      showToast(response?.ok ? '已重設完成紀錄，下次會重新排入全部檔案' : '重設失敗，請稍後再試');
+      const response = await requestBackground({ type: 'PPD_FORGET_COMPLETED' }, { retries: 1 });
+      showToast(response?.ok
+        ? '已重設完成紀錄，下次會重新排入全部檔案'
+        : (response?.error?.message || '重設失敗，請稍後再試'));
     });
     els.openBtn.addEventListener('click', async () => {
-      const response = await sendRuntimeMessage({ type: 'PPD_OPEN_FOLDER' });
+      const response = await requestBackground({ type: 'PPD_OPEN_FOLDER' }, { retries: 1 });
       if (response && response.ok === false) showToast(response.error?.message || '無法開啟下載資料夾');
     });
 
     els.cancelAllBtn.addEventListener('click', async () => {
       els.cancelAllBtn.disabled = true;
-      const response = await sendRuntimeMessage({ type: 'PPD_CANCEL_ALL' });
+      const response = await requestBackground({ type: 'PPD_CANCEL_ALL' }, { retries: 1 });
       if (response?.ok) {
         showToast(response.canceled ? `已取消 ${response.canceled} 個項目` : '目前沒有可取消的項目');
       } else {
@@ -538,7 +607,7 @@
       const uid = button.dataset.uid;
       if (!uid || button.disabled) return;
       button.disabled = true;
-      const response = await sendRuntimeMessage({ type: 'PPD_CANCEL_ITEM', uid });
+      const response = await requestBackground({ type: 'PPD_CANCEL_ITEM', uid }, { retries: 1 });
       if (response?.ok) {
         showToast(response.canceled ? '已取消下載' : '此項目已結束，無法取消');
       } else {
@@ -817,7 +886,7 @@
       }
     } catch (error) {
       state.els.motrixStatus.dataset.kind = 'error';
-      state.els.motrixStatus.textContent = error?.message || '無法連線到 Motrix';
+      state.els.motrixStatus.textContent = describeRuntimeError(error, '無法連線到 Motrix');
       state.els.motrixStatus.title = state.els.motrixStatus.textContent;
     } finally {
       state.els.motrixTestBtn.disabled = false;
@@ -923,6 +992,13 @@
 
   function setSubtitle(text) {
     if (state.els) state.els.subtitle.textContent = text || 'PikPak 網頁下載器';
+  }
+
+  function showExtensionReloadedNotice() {
+    if (state.reloadNoticeShown) return;
+    state.reloadNoticeShown = true;
+    setSubtitle('擴充功能已重新載入');
+    showAlert('擴充功能已重新載入或更新，請按 F5 重新整理此頁面後再試。', 'warning');
   }
 
   function getVisibleItems() {
@@ -1222,7 +1298,11 @@
         state.queue = response.summary;
         renderQueue();
       }
-    } catch {
+    } catch (error) {
+      if (error?.code === 'CONTEXT_INVALIDATED') {
+        stopQueuePolling();
+        showExtensionReloadedNotice();
+      }
       // The service worker may be waking up; the next poll will retry.
     } finally {
       if (seq === state.queueSeq) state.queuePending = false;
@@ -1338,9 +1418,10 @@
         renderFiles();
       }
     } catch (error) {
-      const message = error?.message || '無法與擴充功能背景連線，請重新整理頁面後再試。';
+      const message = describeRuntimeError(error, '無法與擴充功能背景連線，請重新整理頁面後再試。');
+      if (error?.code === 'CONTEXT_INVALIDATED') state.reloadNoticeShown = true;
       state.errorMessage = message;
-      setSubtitle('連線失敗');
+      setSubtitle(error?.code === 'CHANNEL_CLOSED' ? '背景服務重新啟動中' : '連線失敗');
       showAlert(message, 'error');
       renderFiles();
     } finally {
@@ -1478,9 +1559,10 @@
         setSubtitle('建立下載清單失敗');
       }
     } catch (error) {
-      const message = error?.message || '無法與擴充功能背景連線，請重新整理頁面後再試。';
+      const message = describeRuntimeError(error, '無法與擴充功能背景連線，請重新整理頁面後再試。');
+      if (error?.code === 'CONTEXT_INVALIDATED') state.reloadNoticeShown = true;
       showAlert(message, 'error');
-      setSubtitle('建立下載清單失敗');
+      setSubtitle(error?.code === 'CHANNEL_CLOSED' ? '背景服務重新啟動中' : '建立下載清單失敗');
     } finally {
       state.busy = false;
       updateSummary();
@@ -1578,6 +1660,14 @@
   window.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && state.panelOpen) closePanel();
   }, true);
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const code = event?.reason?.code;
+    if (code === 'CHANNEL_CLOSED' || code === 'CONTEXT_INVALIDATED') {
+      // 頁面切換或 Service Worker 重新啟動造成的通道中斷屬於預期情況，不列為未捕捉錯誤。
+      event.preventDefault();
+    }
+  });
 
   function initialize() {
     ensureUI();

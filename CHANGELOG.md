@@ -2,6 +2,15 @@
 
 本專案的所有版本變更記錄。版本號對應 `manifest.json` 內的 `version` 欄位。
 
+## v1.5.1
+
+- 修正 `chrome://extensions` 錯誤頁出現「A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received」的未捕捉錯誤。
+- 面板按鈕（重試失敗、清除已結束、重設完成紀錄、開啟下載資料夾、取消全部、個別取消）改用不會拋出未處理 rejection 的通訊包裝：通道中斷時自動重送一次，仍失敗則顯示中文提示。
+- 掃描資料夾、建立下載清單、測試 Motrix 連線與取消下載等長時間工作期間，Service Worker 會定期呼叫 extension API 保持清醒，避免閒置 30 秒被 Chrome 回收而中斷回應。
+- 擴充功能重新載入或更新後（Extension context invalidated）會停止佇列輪詢，並提示按 F5 重新整理頁面。
+- 背景訊息監聽器在頁面已關閉／導覽（回應通道關閉）時會安全忽略，不再留下未處理的例外。
+- 新增單元測試：訊息監聽器只回應一次且能容忍已關閉的回應通道；content script 通訊錯誤分類與自動重送。
+
 ## v1.5.0
 
 - 新增「失敗自動重試」設定（0～5 次，預設 2 次）。
