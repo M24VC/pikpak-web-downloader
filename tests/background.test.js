@@ -1449,3 +1449,137 @@ test('background message listener: always settles once and tolerates a closed re
     process.off('unhandledRejection', onUnhandled);
   }
 });
+
+test('background manual retry: an interrupted browser download is resumed instead of restarted', async () => {
+  const harness = await driveHarnessWithFiles(['f1']);
+  await chrome.storage.local.set({ autoRetry: '0' });
+
+  const first = await harness.sendMessage(startRequest(['f1']));
+  assert.equal(first.ok, true);
+  await waitFor(() => harness.downloadCalls.length === 1);
+  const id = harness.downloadCalls[0].id;
+
+  harness.downloadStates.set(id, { id, state: 'interrupted', error: 'NETWORK_FAILED', bytesReceived: 1, totalBytes: 10, filename: 'PikPak/f1.bin' });
+  harness.emitDownloadChange({ id, state: { current: 'interrupted' }, error: { current: 'NETWORK_FAILED' } });
+  await wait(60);
+
+  const failed = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  assert.equal(failed.summary.counts.error, 1);
+
+  const retry = await harness.sendMessage({ type: 'PPD_RETRY_FAILED' });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.retried, 1);
+
+  await waitFor(() => harness.resumedIds.length === 1);
+  assert.equal(harness.resumedIds[0], id);
+  assert.equal(harness.downloadCalls.length, 1);
+
+  const after = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  assert.equal(after.summary.counts.downloading, 1);
+  assert.equal(after.summary.counts.error, 0);
+});
+
+test('background manual retry: items waiting for auto-retry are retried immediately', async () => {
+  const harness = await driveHarnessWithFiles(['f1']);
+  await chrome.storage.local.set({ autoRetry: '2' });
+
+  const first = await harness.sendMessage(startRequest(['f1']));
+  assert.equal(first.ok, true);
+  await waitFor(() => harness.downloadCalls.length === 1);
+  const id = harness.downloadCalls[0].id;
+
+  harness.downloadStates.set(id, { id, state: 'interrupted', error: 'NETWORK_FAILED', bytesReceived: 1, totalBytes: 10, filename: 'PikPak/f1.bin' });
+  harness.emitDownloadChange({ id, state: { current: 'interrupted' }, error: { current: 'NETWORK_FAILED' } });
+  await wait(60);
+
+  const waiting = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  assert.equal(waiting.summary.counts.pending, 1);
+  assert.equal(waiting.summary.counts.error, 0);
+  assert.equal(waiting.summary.retryWaiting, 1);
+
+  const retry = await harness.sendMessage({ type: 'PPD_RETRY_FAILED' });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.retried, 1);
+
+  await waitFor(() => harness.resumedIds.length === 1);
+  assert.equal(harness.resumedIds[0], id);
+  const after = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+  assert.equal(after.summary.counts.downloading, 1);
+  assert.equal(after.summary.retryWaiting, 0);
+});
+
+test('background manual retry: Motrix items are retried with the latest panel settings', async () => {
+  let addCount = 0;
+  const rpcCalls = [];
+  const tasks = new Map();
+  const harness = await loadBackgroundHarness({
+    fetchImpl: async (url, init) => {
+      const parsed = new URL(url);
+      if ((parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') && parsed.pathname === '/jsonrpc') {
+        const body = JSON.parse(init.body);
+        rpcCalls.push({ port: Number(parsed.port), body });
+        if (parsed.port !== '16801') throw new Error('connect ECONNREFUSED');
+        if (body.method === 'aria2.getGlobalOption') {
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { dir: 'D:\\Downloads', 'max-concurrent-downloads': '3' } });
+        }
+        if (body.method === 'aria2.addUri') {
+          addCount += 1;
+          const gid = `g${addCount}`;
+          tasks.set(gid, { gid, status: 'active', totalLength: '10', completedLength: '1', errorMessage: '' });
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: gid });
+        }
+        if (body.method === 'aria2.tellStatus') {
+          return jsonResponse({ jsonrpc: '2.0', id: body.id, result: tasks.get(body.params[1]) });
+        }
+        return jsonResponse({ jsonrpc: '2.0', id: body.id, result: [] });
+      }
+      if (parsed.hostname === 'user.mypikpak.com' && parsed.pathname === '/v1/shield/captcha/init') {
+        return jsonResponse({ captcha_token: 'cap-token', expires_in: 300 });
+      }
+      if (parsed.hostname === 'api-drive.mypikpak.com') {
+        if (parsed.pathname === '/drive/v1/files') return jsonResponse({ files: [], next_page_token: '' });
+        if (parsed.pathname === '/drive/v1/files/f1') {
+          return jsonResponse({ id: 'f1', name: 'f1.bin', web_content_link: 'https://dl.example/f1' });
+        }
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }
+  });
+
+  const start = await harness.sendMessage(startRequest(['f1'], {
+    downloader: 'motrix',
+    motrix: { port: '16800', secret: 'old-secret', dir: '' }
+  }));
+  assert.equal(start.ok, true);
+
+  let failed = null;
+  const failDeadline = Date.now() + 5000;
+  while (Date.now() < failDeadline) {
+    const summary = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+    if (summary.summary.counts.error === 1) { failed = summary; break; }
+    await wait(50);
+  }
+  assert.ok(failed, 'the item should fail while Motrix is unreachable on the old port');
+  assert.equal(failed.summary.items[0].errorCode, 'MOTRIX_UNREACHABLE');
+
+  // 使用者在面板把 RPC 埠改成 16801、密鑰改成 new-secret，Motrix 也在新埠上線。
+  await chrome.storage.local.set({ motrixPort: '16801', motrixSecret: 'new-secret', motrixDir: '', motrixConnections: '' });
+
+  const retry = await harness.sendMessage({ type: 'PPD_RETRY_FAILED' });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.retried, 1);
+
+  let after = null;
+  const retryDeadline = Date.now() + 5000;
+  while (Date.now() < retryDeadline) {
+    const summary = await harness.sendMessage({ type: 'PPD_GET_QUEUE' });
+    if (summary.summary.counts.downloading === 1) { after = summary; break; }
+    await wait(50);
+  }
+  assert.ok(after, 'the retried item should be downloading via the new Motrix settings');
+  assert.equal(addCount, 1);
+  const addCall = rpcCalls.find((call) => call.body.method === 'aria2.addUri');
+  assert.ok(addCall);
+  assert.equal(addCall.port, 16801);
+  assert.equal(addCall.body.params[0], 'token:new-secret');
+});

@@ -2,6 +2,16 @@
 
 本專案的所有版本變更記錄。版本號對應 `manifest.json` 內的 `version` 欄位。
 
+## v1.5.2
+
+- 修正「重試失敗」在部分情況按了沒反應或反覆失敗：
+  - Motrix 模式重試時改用面板「最新」的 RPC 埠、密鑰、下載目錄與每任務連接數（原本沿用佇列建立當下的舊設定），並清除 Motrix 設定快取。
+  - 瀏覽器中斷的下載按「重試失敗」時會先用 `chrome.downloads.resume()` 續傳，續傳失敗才重新下載（原本直接重新下載一份）。
+  - 正在「等待自動重試」的項目也會算進「重試失敗 (N)」，按下去會立刻重試並重新給一次自動重試額度。
+  - 按「重試失敗」時清除登入狀態快取，重新向 PikPak 分頁讀取最新 Token。
+  - 一定有提示：沒有失敗項目時顯示「目前沒有失敗的項目可重試」；重試後又失敗時顯示「重試後仍失敗：<原因>」。
+- 新增 3 個單元測試：瀏覽器中斷下載續傳重試、等待自動重試項目立即重試、Motrix 使用最新面板設定重試。
+
 ## v1.5.1
 
 - 修正 `chrome://extensions` 錯誤頁出現「A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received」的未捕捉錯誤。

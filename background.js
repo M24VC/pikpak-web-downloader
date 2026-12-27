@@ -1490,6 +1490,11 @@ async function buildQueueSummary() {
     });
   }
   const counts = countQueue();
+  const now = Date.now();
+  const retryWaiting = queue.filter((item) => item
+    && item.status === 'pending'
+    && item.nextRetryAt
+    && item.nextRetryAt > now).length;
 
   const activeItems = queue.filter((item) => item.status === 'downloading' && item.downloadId);
   const downloadInfo = new Map();
@@ -1573,6 +1578,7 @@ async function buildQueueSummary() {
 
   return {
     counts,
+    retryWaiting,
     progress,
     doneBytes,
     totalBytes,
@@ -1587,11 +1593,41 @@ async function handleGetQueue() {
   return { ok: true, summary };
 }
 
+async function readStoredMotrixSettings() {
+  try {
+    const stored = await chrome.storage.local.get(['motrixPort', 'motrixSecret', 'motrixDir', 'motrixConnections']);
+    return stored && typeof stored === 'object' ? stored : {};
+  } catch {
+    return {};
+  }
+}
+
+// 佇列項目建立時會把當下的 Motrix 設定（埠、密鑰、目錄、連線數）記在 item.motrix。
+// 使用者修正面板設定後按「重試失敗」時，要改用最新設定，否則會一直拿舊的埠／密鑰重試而繼續失敗。
+function applyLatestMotrixSettings(item, stored) {
+  if (!item || item.downloader !== 'motrix') return;
+  const current = normalizeMotrixConfig(item.motrix || {});
+  const merged = { ...current };
+  if (stored?.motrixPort !== undefined) merged.port = stored.motrixPort;
+  if (stored?.motrixSecret !== undefined) merged.secret = stored.motrixSecret;
+  if (stored?.motrixDir !== undefined) merged.dir = stored.motrixDir;
+  if (stored?.motrixConnections !== undefined) merged.connections = stored.motrixConnections;
+  item.motrix = normalizeMotrixConfig(merged);
+}
+
 async function handleRetryFailed() {
   await loadQueue();
+  const now = Date.now();
+  const storedMotrix = await readStoredMotrixSettings();
   let retried = 0;
   for (const item of queue) {
+    if (!item || typeof item !== 'object') continue;
     if (item.status === 'error') {
+      if (item.downloader !== 'motrix' && item.errorCode === 'DOWNLOAD_INTERRUPTED' && item.downloadId !== null && item.downloadId !== undefined) {
+        // 瀏覽器中斷的下載先嘗試用 chrome.downloads.resume() 續傳，續傳失敗才重新下載。
+        item.resumeDownloadId = item.downloadId;
+      }
+      applyLatestMotrixSettings(item, storedMotrix);
       item.status = 'pending';
       item.error = null;
       item.errorCode = null;
@@ -1600,7 +1636,14 @@ async function handleRetryFailed() {
       item.motrixReceived = 0;
       item.retryCount = 0;
       item.nextRetryAt = 0;
-      item.updatedAt = Date.now();
+      item.updatedAt = now;
+      retried += 1;
+    } else if (item.status === 'pending' && item.nextRetryAt && item.nextRetryAt > now) {
+      // 正在等待自動重試的項目：手動按「重試失敗」時立刻重試，並重新給一次自動重試額度。
+      applyLatestMotrixSettings(item, storedMotrix);
+      item.retryCount = 0;
+      item.nextRetryAt = 0;
+      item.updatedAt = now;
       retried += 1;
     }
   }
@@ -1608,9 +1651,13 @@ async function handleRetryFailed() {
     queuePausedReason = '';
     motrixWarning = '';
     motrixFailureStreak = 0;
+    motrixOptionCache.clear();
+    authCache.clear();
     await persistQueue();
     updateBadge();
     broadcastQueueUpdate();
+  }
+  if (retried || queue.some((item) => isPendingForPump(item))) {
     pumpQueue().catch((error) => {
       console.warn('[PikPak Downloader] pump error:', error?.code || error?.message || 'unknown');
     });

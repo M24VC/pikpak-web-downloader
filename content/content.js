@@ -52,7 +52,8 @@
       motrixConnections: ''
     },
     toastTimer: null,
-    reloadNoticeShown: false
+    reloadNoticeShown: false,
+    retryWatchUntil: 0
   };
 
   function formatBytes(bytes) {
@@ -567,11 +568,18 @@
     els.downloadBtn.addEventListener('click', () => startDownloads());
     els.retryBtn.addEventListener('click', async () => {
       const response = await requestBackground({ type: 'PPD_RETRY_FAILED' }, { retries: 1 });
-      if (response?.ok) {
-        if (response.retried) showToast(`已重新排入 ${response.retried} 個失敗項目`);
-      } else {
+      if (!response?.ok) {
         showToast(response?.error?.message || '重試失敗，請稍後再試');
+        await refreshQueue();
+        return;
       }
+      if (!response.retried) {
+        showToast('目前沒有失敗的項目可重試');
+        await refreshQueue();
+        return;
+      }
+      state.retryWatchUntil = Date.now() + 12_000;
+      showToast(`已重新排入 ${response.retried} 個失敗項目`);
       await refreshQueue();
     });
     els.clearBtn.addEventListener('click', async () => {
@@ -994,6 +1002,20 @@
     if (state.els) state.els.subtitle.textContent = text || 'PikPak 網頁下載器';
   }
 
+  // 按下「重試失敗」後若很快又回到失敗狀態，直接跳出實際的失敗原因，避免看起來像「按了沒反應」。
+  function checkRetryOutcome(summary) {
+    if (!state.retryWatchUntil) return;
+    if (Date.now() > state.retryWatchUntil) {
+      state.retryWatchUntil = 0;
+      return;
+    }
+    const errorCount = Number(summary?.counts?.error) || 0;
+    if (errorCount <= 0) return;
+    state.retryWatchUntil = 0;
+    const failed = (summary.items || []).find((item) => item && item.status === 'error' && item.error);
+    showToast(`重試後仍失敗：${failed?.error || '請查看佇列中的失敗原因'}`, 5200);
+  }
+
   function showExtensionReloadedNotice() {
     if (state.reloadNoticeShown) return;
     state.reloadNoticeShown = true;
@@ -1262,8 +1284,9 @@
     state.els.cancelAllBtn.disabled = activeCount === 0;
     state.els.cancelAllBtn.textContent = activeCount ? `取消全部 (${activeCount})` : '取消全部';
     const finishedCount = counts.complete + counts.error + counts.canceled;
-    state.els.retryBtn.disabled = counts.error === 0;
-    state.els.retryBtn.textContent = counts.error ? `重試失敗 (${counts.error})` : '重試失敗';
+    const retryableCount = (Number(counts.error) || 0) + (Number(summary.retryWaiting) || 0);
+    state.els.retryBtn.disabled = retryableCount === 0;
+    state.els.retryBtn.textContent = retryableCount ? `重試失敗 (${retryableCount})` : '重試失敗';
     state.els.clearBtn.disabled = finishedCount === 0;
     state.els.clearBtn.textContent = finishedCount ? `清除已結束 (${finishedCount})` : '清除已結束';
     updateFabBadge(counts);
@@ -1297,6 +1320,7 @@
       if (response?.ok && response.summary) {
         state.queue = response.summary;
         renderQueue();
+        checkRetryOutcome(response.summary);
       }
     } catch (error) {
       if (error?.code === 'CONTEXT_INVALIDATED') {
